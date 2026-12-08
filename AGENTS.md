@@ -34,3 +34,4 @@ PostgreSQL is required (Prisma ORM). S3/R2 object storage is optional (only for 
 - Registration requires the email to be in `INVITE_ALLOWLIST` env var (comma-separated). Default dev config includes `test@example.com`.
 - The API throws on startup if `JWT_SECRET` is missing.
 - `.env.example` files referenced in README do not exist in the repo; create `.env` files manually.
+- Windows 10 or newer can run the local SQLite edition with `windows/Start-Contextboard.bat` (or `npm run start:windows`). That launcher generates the SQLite Prisma client. Run `npx prisma generate` in `api/` before using the PostgreSQL dev server again.
