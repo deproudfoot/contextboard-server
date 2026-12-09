@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { npmInvocation } from "./windows-npm.mjs";
 import { isSupportedWindowsRelease } from "./windows-version.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -47,8 +48,9 @@ function run(command, args, options) {
   });
 }
 
-function npmBin() {
-  return process.platform === "win32" ? "npm.cmd" : "npm";
+function runNpm(args, options) {
+  const invocation = npmInvocation(args);
+  return run(invocation.command, invocation.args, { ...options, shell: invocation.shell });
 }
 
 function newestMtime(dir) {
@@ -94,10 +96,10 @@ const env = {
 const apiModules = path.join(apiDir, "node_modules", "bcryptjs");
 const webModules = path.join(webDir, "node_modules", "vite");
 if (process.platform === "win32" || !fs.existsSync(apiModules)) {
-  await run(npmBin(), ["install"], { cwd: apiDir, env });
+  await runNpm(["install"], { cwd: apiDir, env });
 }
 if (process.platform === "win32" || !fs.existsSync(webModules)) {
-  await run(npmBin(), ["install"], { cwd: webDir, env });
+  await runNpm(["install"], { cwd: webDir, env });
 }
 
 const prismaCli = path.join(apiDir, "node_modules", "prisma", "build", "index.js");
@@ -115,7 +117,7 @@ const stampPath = path.join(dataDir, "web-api-base.txt");
 const stamped = fs.existsSync(stampPath) ? fs.readFileSync(stampPath, "utf8").trim() : "";
 const sourceChanged = !fs.existsSync(distIndex) || newestMtime(path.join(webDir, "src")) > fs.statSync(distIndex).mtimeMs;
 if (sourceChanged || stamped !== publicBase) {
-  await run(npmBin(), ["run", "build"], {
+  await runNpm(["run", "build"], {
     cwd: webDir,
     env: { ...env, VITE_API_BASE: publicBase }
   });

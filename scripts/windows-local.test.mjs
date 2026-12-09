@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { safeUploadPath, sqliteFilePath } from "../api/src/localFiles.js";
 import { detectDesktopPlatform, threadCaptureSteps } from "../web/src/captureInstructions.js";
+import { npmInvocation } from "./windows-npm.mjs";
 import { isSupportedWindowsRelease } from "./windows-version.mjs";
 
 const win = path.win32;
@@ -79,5 +80,28 @@ assert.equal(isSupportedWindowsRelease("10.0.10240"), true);
 assert.equal(isSupportedWindowsRelease("10.0.19045"), true);
 assert.equal(isSupportedWindowsRelease("10.0.22631"), true);
 assert.equal(isSupportedWindowsRelease("10.0.10239"), false);
+
+const npmCli = "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js";
+const nodeExe = "C:\\Program Files\\nodejs\\node.exe";
+const direct = npmInvocation(["install"], {
+  platform: "win32",
+  execPath: nodeExe,
+  pathApi: win,
+  existsSync: (candidate) => candidate === npmCli
+});
+assert.equal(direct.shell, false);
+assert.equal(direct.command, nodeExe);
+assert.deepEqual(direct.args, [npmCli, "install"]);
+assert.equal(direct.command.endsWith(".cmd"), false);
+
+const throughShell = npmInvocation(["run", "build"], {
+  platform: "win32",
+  execPath: nodeExe,
+  pathApi: win,
+  existsSync: () => false
+});
+assert.equal(throughShell.shell, true);
+assert.equal(throughShell.command, "npm.cmd");
+assert.deepEqual(throughShell.args, ["run", "build"]);
 
 console.log("windows local checks passed");
