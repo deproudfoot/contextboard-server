@@ -2,13 +2,18 @@ import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import jwt from "jsonwebtoken";
-import bcrypt from "bcrypt";
+import bcrypt from "bcryptjs";
 import http from "http";
+import fs from "fs";
+import path from "path";
+import os from "os";
+import { fileURLToPath } from "url";
 import { WebSocketServer } from "ws";
 import crypto from "crypto";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { PrismaClient } from "@prisma/client";
+import { safeUploadPath, sqliteFilePath } from "./localFiles.js";
 
 dotenv.config();
 
@@ -81,7 +86,55 @@ function isInvited(email) {
     .split(",")
     .map((item) => item.trim().toLowerCase())
     .filter(Boolean);
+  if (allowlist.includes("*")) return true;
   return allowlist.includes(email.toLowerCase());
+}
+
+function defaultDataDir() {
+  if (process.env.CONTEXTBOARD_DATA_DIR) return path.resolve(process.env.CONTEXTBOARD_DATA_DIR);
+  const sqlitePath = sqliteFilePath(process.env.DATABASE_URL || "");
+  if (sqlitePath) return path.dirname(sqlitePath);
+  if (process.platform === "win32") {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(base, "Contextboard");
+  }
+  return path.join(os.homedir(), ".local", "share", "contextboard");
+}
+
+const localUploadsEnabled =
+  process.env.LOCAL_UPLOADS === "1" ||
+  String(process.env.DATABASE_URL || "").startsWith("file:");
+const uploadDir = path.join(defaultDataDir(), "uploads");
+const pendingUploads = new Map();
+
+function rememberUpload(key, contentType) {
+  const now = Date.now();
+  for (const [pendingKey, pending] of pendingUploads) {
+    if (pending.expires <= now) pendingUploads.delete(pendingKey);
+  }
+  pendingUploads.set(key, { contentType, expires: now + 2 * 60 * 1000 });
+}
+
+function takePendingUpload(key) {
+  const pending = pendingUploads.get(key);
+  if (!pending) return null;
+  pendingUploads.delete(key);
+  if (pending.expires <= Date.now()) return null;
+  return pending;
+}
+
+function routeKey(param) {
+  try {
+    if (Array.isArray(param)) return param.map((part) => decodeURIComponent(part)).join("/");
+    return decodeURIComponent(String(param || ""));
+  } catch {
+    return "";
+  }
+}
+
+function publicBase(req) {
+  if (process.env.PUBLIC_BASE_URL) return process.env.PUBLIC_BASE_URL.replace(/\/$/, "");
+  return `${req.protocol}://${req.get("host")}`;
 }
 
 function isEditor(role) {
@@ -113,7 +166,11 @@ function getAccessRole(board, userId) {
 }
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    platform: process.platform,
+    database: String(process.env.DATABASE_URL || "").startsWith("file:") ? "sqlite" : "postgres"
+  });
 });
 
 app.get("/health/uploads", (_req, res) => {
@@ -249,28 +306,72 @@ app.get("/boards/:id", authMiddleware, async (req, res) => {
 });
 
 app.post("/uploads", authMiddleware, async (req, res) => {
-  if (!s3Client || !s3Bucket) {
-    return res.status(500).json({ error: "Uploads are not configured" });
-  }
   const { filename, contentType } = req.body ?? {};
   if (!filename || !contentType) {
     return res.status(400).json({ error: "Filename and contentType are required" });
   }
   const safeName = String(filename).replace(/[^a-zA-Z0-9._-]/g, "_");
   const key = `${req.userId}/${crypto.randomUUID()}-${safeName}`;
-  const command = new PutObjectCommand({
-    Bucket: s3Bucket,
-    Key: key,
-    ContentType: contentType
-  });
-  const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 60 });
-  const publicBase = s3PublicBaseUrl
-    ? s3PublicBaseUrl.replace(/\/$/, "")
-    : s3Endpoint
-    ? `${s3Endpoint.replace(/\/$/, "")}/${s3Bucket}`
-    : "";
-  const publicUrl = publicBase ? `${publicBase}/${key}` : null;
-  return res.json({ uploadUrl, publicUrl, key });
+  if (s3Client && s3Bucket) {
+    const command = new PutObjectCommand({
+      Bucket: s3Bucket,
+      Key: key,
+      ContentType: contentType
+    });
+    const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 60 });
+    const assetBase = s3PublicBaseUrl
+      ? s3PublicBaseUrl.replace(/\/$/, "")
+      : s3Endpoint
+      ? `${s3Endpoint.replace(/\/$/, "")}/${s3Bucket}`
+      : "";
+    const publicUrl = assetBase ? `${assetBase}/${key}` : null;
+    return res.json({ uploadUrl, publicUrl, key });
+  }
+  if (localUploadsEnabled) {
+    if (!safeUploadPath(uploadDir, key)) {
+      return res.status(400).json({ error: "Invalid filename" });
+    }
+    rememberUpload(key, String(contentType).slice(0, 200));
+    const uploadUrl = `${publicBase(req)}/uploads/local/${key.split("/").map(encodeURIComponent).join("/")}`;
+    return res.json({ uploadUrl, publicUrl: uploadUrl, key });
+  }
+  return res.status(500).json({ error: "Uploads are not configured" });
+});
+
+app.put(
+  "/uploads/local/*key",
+  express.raw({ type: () => true, limit: "50mb" }),
+  (req, res) => {
+    const key = routeKey(req.params.key);
+    const pending = takePendingUpload(key);
+    const filePath = safeUploadPath(uploadDir, key);
+    if (!pending || !filePath) {
+      return res.status(404).json({ error: "Upload was not requested" });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: "Upload body is empty" });
+    }
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, req.body);
+    fs.writeFileSync(`${filePath}.content-type`, pending.contentType);
+    return res.json({ ok: true });
+  }
+);
+
+app.get("/uploads/local/*key", (req, res) => {
+  const key = routeKey(req.params.key);
+  const filePath = safeUploadPath(uploadDir, key);
+  if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    return res.status(404).json({ error: "File not found" });
+  }
+  const typePath = `${filePath}.content-type`;
+  const contentType = fs.existsSync(typePath)
+    ? fs.readFileSync(typePath, "utf8").split("\n")[0].trim()
+    : "application/octet-stream";
+  res.setHeader("Content-Type", contentType || "application/octet-stream");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "private, max-age=3600");
+  return res.sendFile(filePath);
 });
 
 app.put("/boards/:id", authMiddleware, async (req, res) => {
@@ -599,7 +700,29 @@ wss.on("connection", async (socket, req) => {
   }
 });
 
-const port = process.env.PORT || 3000;
-server.listen(port, () => {
-  console.log(`API listening on ${port}`);
-});
+if (process.env.SERVE_WEB === "1") {
+  const webDist = process.env.WEB_DIST
+    ? path.resolve(process.env.WEB_DIST)
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");
+  const indexFile = path.join(webDist, "index.html");
+  if (!fs.existsSync(indexFile)) {
+    throw new Error(`SERVE_WEB is set, but ${indexFile} is missing. Build the web app first.`);
+  }
+  app.use(express.static(webDist, { index: false }));
+  app.use((req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") return next();
+    if (path.extname(req.path)) return next();
+    return res.sendFile(indexFile);
+  });
+}
+
+const port = Number(process.env.PORT) || 3000;
+const host = process.env.HOST;
+const onListen = () => {
+  console.log(`API listening on ${host || "0.0.0.0"}:${port}`);
+};
+if (host) {
+  server.listen(port, host, onListen);
+} else {
+  server.listen(port, onListen);
+}

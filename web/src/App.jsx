@@ -27,6 +27,7 @@ import {
   summarizeThread,
   threadToHexagons
 } from "./facebookThread";
+import { bookmarkBarName, detectDesktopPlatform, threadCaptureSteps } from "./captureInstructions";
 
 function Field({ label, ...props }) {
   return (
@@ -130,6 +131,10 @@ function ThreadImportModal({ paste, bookmarklet, onPaste, onReadClipboard, onPla
     ? `${parsed.items.length} tokens · ${counts.post} post, ${counts.comment} ${counts.comment === 1 ? "comment" : "comments"}, ${counts.reply} ${counts.reply === 1 ? "reply" : "replies"}`
     : "";
 
+  const platform = useMemo(() => detectDesktopPlatform(), []);
+  const steps = useMemo(() => threadCaptureSteps(platform), [platform]);
+  const barName = bookmarkBarName(platform);
+
   async function copyText(value, note) {
     try {
       await navigator.clipboard.writeText(value);
@@ -150,17 +155,15 @@ function ThreadImportModal({ paste, bookmarklet, onPaste, onReadClipboard, onPla
         </div>
         <div className="modal-body">
           <ol className="thread-steps">
-            <li>Click Copy bookmark address.</li>
-            <li>On your Mac, press Command-Shift-B to show the bookmarks bar under the address field.</li>
-            <li>Control-click that bar, or two-finger click it, and choose Add Page.</li>
-            <li>Name it Capture thread. Paste into the address field. Click Save.</li>
-            <li>Open the Facebook post, expand the comments, then click Capture thread on the bookmarks bar. Paste the capture here.</li>
+            {steps.map((step) => (
+              <li key={step}>{step}</li>
+            ))}
           </ol>
           <div className="panel-row">
             <button
               className="button"
               type="button"
-              onClick={() => copyText(bookmarklet, "Bookmark address copied. Add it from the bookmarks bar.")}
+              onClick={() => copyText(bookmarklet, `Bookmark address copied. Add it from the ${barName}.`)}
             >
               Copy bookmark address
             </button>
